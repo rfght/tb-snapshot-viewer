@@ -9,6 +9,9 @@ var all_paths = PoolStringArray()
 var filtered = PoolStringArray()
 
 func _ready():
+	# --- БЛОКИРОВКА ПОВОРОТА ЭКРАНА ---
+	OS.set_screen_orientation(0)
+	
 	# --- ПРИНУДИТЕЛЬНЫЕ РАЗМЕРЫ ИЗ КОДА ---
 	set_anchors_and_margins_preset(Control.PRESET_WIDE)
 	
@@ -24,19 +27,11 @@ func _ready():
 	tree.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	# ---------------------------------------
 
-	# --- НАСТРОЙКИ КАК В ПРОВОДНИКЕ ---
-	tree.hide_root = true        # Скрываем невидимый корень, чтобы верхние папки были в начале списка
-	tree.select_mode = Tree.SELECT_ROW # Выделяем строку целиком, а не только текст
-	tree.column_titles_visible = false # Убираем заголовок колонки
-	tree.allow_reselect = true
-	tree.connect("item_mouse_selected", self, "_on_item_mouse_selected")
-	# ---------------------------------------
-
 	clear_btn.connect("pressed", self, "_on_clear")
 	search_box.connect("text_changed", self, "_on_search")
 	
 	# ВАЖНО: Убедись, что путь правильный!
-	_load_snapshot("res://structure.json")
+	_load_snapshot("res://structure.json") 
 
 func _on_clear():
 	search_box.text = ""
@@ -96,20 +91,10 @@ func _rebuild_tree():
 				item.set_text(0, part + ("/" if is_dir else ""))
 				item.set_metadata(0, cur_path)
 				
-				# Закрываем папки по умолчанию
+				# Папки закрыты по умолчанию
 				item.collapsed = true 
 				
 				nodes[cur_path] = item
 			parent = nodes[cur_path]
 		count += 1
 	status.text = "Показано: %d / %d" % [count, all_paths.size()]
-
-# Копирование пути по правому клику мыши
-func _on_item_mouse_selected(pos, mouse_button_index):
-	if mouse_button_index == BUTTON_RIGHT: # Проверяем, что нажата именно правая кнопка
-		var item = tree.get_selected()
-		if item:
-			var path = item.get_metadata(0)
-			if path != "":
-				OS.clipboard = path
-				status.text = "Скопировано в буфер: " + path
