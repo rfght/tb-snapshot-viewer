@@ -16,7 +16,8 @@ config/icon="res://icon.png"
 
 [display]
 
-window/handheld/orientation="portrait"
+window/handheld/orientation=1
+window/handheld/orientation_override=1
 
 [gui]
 
