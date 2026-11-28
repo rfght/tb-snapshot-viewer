@@ -1,0 +1,52 @@
+name: Build Godot APK
+
+on:
+  push:
+    branches: [ "main" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v4
+
+    - name: Set up JDK 17
+      uses: actions/setup-java@v3
+      with:
+        distribution: 'temurin'
+        java-version: '17'
+
+    - name: Setup Android SDK
+      uses: android-actions/setup-android@v3
+
+    - name: Download Godot 3.5.3 headless
+      run: |
+        wget https://github.com/godotengine/godot/releases/download/3.5.3-stable/Godot_v3.5.3-stable_linux_headless.64.zip
+        unzip Godot_v3.5.3-stable_linux_headless.64.zip
+        mv Godot_v3.5.3-stable_linux_headless.64 godot
+        chmod +x godot
+
+    - name: Download Godot Export Templates
+      run: |
+        wget https://github.com/godotengine/godot/releases/download/3.5.3-stable/Godot_v3.5.3-stable_export_templates.tpz
+        mkdir -p ~/.local/share/godot/templates/3.5.3.stable
+        unzip Godot_v3.5.3-stable_export_templates.tpz
+        mv templates/* ~/.local/share/godot/templates/3.5.3.stable/
+
+    - name: Setup Android Keystore
+      run: |
+        mkdir -p ~/.android
+        keytool -genkey -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+
+    - name: Export APK
+      run: |
+        ./godot --path . --export-debug "Android" ./build.apk
+
+    - name: Upload APK
+      uses: actions/upload-artifact@v4
+      with:
+        name: TanksBlitz-Snapshot-APK
+        path: ./build.apk
