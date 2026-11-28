@@ -14,14 +14,25 @@ jobs:
       uses: actions/checkout@v4
 
     - name: Set up JDK 17
-      uses: actions/setup-java@v3
+      uses: actions/setup-java@v4
       with:
         distribution: 'temurin'
         java-version: '17'
 
+    # УСТАНАВЛИВАЕМ ANDROID SDK ВРУЧНУЮ (вместо глючного экшена)
     - name: Setup Android SDK
-      uses: android-actions/setup-android@v2
+      run: |
+        wget https://dl.google.com/android/repository/commandlinetools-linux-9477386_latest.zip
+        mkdir -p $HOME/android-sdk/cmdline-tools
+        unzip -q commandlinetools-linux-9477386_latest.zip -d $HOME/android-sdk/cmdline-tools
+        mv $HOME/android-sdk/cmdline-tools/cmdline-tools $HOME/android-sdk/cmdline-tools/latest
+        yes | $HOME/android-sdk/cmdline-tools/latest/bin/sdkmanager --licenses
+        $HOME/android-sdk/cmdline-tools/latest/bin/sdkmanager "platform-tools" "platforms;android-33" "build-tools;33.0.2"
+        echo "ANDROID_SDK_ROOT=$HOME/android-sdk" >> $GITHUB_ENV
+        echo "ANDROID_HOME=$HOME/android-sdk" >> $GITHUB_ENV
+        echo "$HOME/android-sdk/platform-tools" >> $GITHUB_PATH
 
+    # СКАЧИВАЕМ GODOT
     - name: Download Godot 3.5.3 headless
       run: |
         wget https://github.com/godotengine/godot/releases/download/3.5.3-stable/Godot_v3.5.3-stable_linux_headless.64.zip
@@ -29,6 +40,7 @@ jobs:
         mv Godot_v3.5.3-stable_linux_headless.64 godot
         chmod +x godot
 
+    # СКАЧИВАЕМ ШАБЛОНЫ
     - name: Download Godot Export Templates
       run: |
         wget https://github.com/godotengine/godot/releases/download/3.5.3-stable/Godot_v3.5.3-stable_export_templates.tpz
@@ -36,15 +48,18 @@ jobs:
         unzip Godot_v3.5.3-stable_export_templates.tpz
         mv templates/* ~/.local/share/godot/templates/3.5.3.stable/
 
+    # СОЗДАЕМ КЛЮЧ (для отладочной сборки)
     - name: Setup Android Keystore
       run: |
         mkdir -p ~/.android
         keytool -genkey -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
 
+    # ЭКСПОРТИРУЕМ APK
     - name: Export APK
       run: |
         ./godot --path . --export-debug "Android" ./build.apk
 
+    # ОТПРАВЛЯЕМ РЕЗУЛЬТАТ
     - name: Upload APK
       uses: actions/upload-artifact@v4
       with:
