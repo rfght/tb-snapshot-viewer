@@ -2,6 +2,8 @@ extends Control
 
 const MAX_SEARCH_RESULTS: int = 300
 const FAVORITES_PATH: String = "user://favorites.json"
+const DOUBLE_TAP_MAX_SEC: float = 0.38
+const DOUBLE_TAP_MAX_DIST: float = 28.0
 
 enum TypeFilter { ALL, DIRS, ARCHIVES, FILES }
 
@@ -13,18 +15,27 @@ onready var path_label = get_node_or_null("VBox/PathLabel")
 onready var status = get_node_or_null("VBox/StatusLabel")
 
 var all_paths = PoolStringArray()
-var _searchable_paths = [] # Массив словарей: {"raw": String, "lower": String}
+var _searchable_paths = [] # {"raw": String, "lower": String}
 var filtered = []
 var _total_matches: int = 0
-var current_dir = ""
+var current_dir: String = ""
 var dir_contents = {}
 var _search_timer: Timer
 
 var _type_filter: int = TypeFilter.ALL
 var _search_in_current_dir: bool = false
+# Элемент избранного: {"path": String, "is_dir": bool}
 var _favorites = []
+var _showing_favorites_view: bool = false
 
-# Шрифты и стили
+# Для надёжного двойного тапа на телефоне
+var _last_tap_idx: int = -1
+var _last_tap_time: float = -10.0
+var _last_tap_pos: Vector2 = Vector2.ZERO
+var _touch_down_pos: Vector2 = Vector2.ZERO
+var _touch_moved: bool = false
+
+# Шрифты и палитра
 var _font_data: DynamicFontData
 var _list_font: DynamicFont
 var _ui_font: DynamicFont
@@ -32,6 +43,7 @@ var _small_font: DynamicFont
 var _btn_normal: StyleBoxFlat
 var _btn_hover: StyleBoxFlat
 var _btn_active: StyleBoxFlat
+var _empty_focus: StyleBoxEmpty
 var _surface_color: Color = Color("#161A22")
 var _elevated_color: Color = Color("#202633")
 var _border_color: Color = Color("#283040")
@@ -43,27 +55,26 @@ var _folder_color: Color = Color("#7CB0FF")
 var _gold_color: Color = Color("#F5C97B")
 
 # Динамические UI-элементы
+var _filter_btn: Button
+var _more_btn: Button
+
 var _crumb_panel: PanelContainer
 var _crumb_scroll: ScrollContainer
 var _crumb_box: HBoxContainer
 var _crumb_count_label: Label
 
-var _controls_box: VBoxContainer
-var _filter_row: HBoxContainer
-var _action_row: HBoxContainer
+var _filter_popup: PanelContainer
 var _filter_buttons := {}
 var _scope_btn: Button
-var _fav_add_btn: Button
-var _fav_toggle_btn: Button
 
-var _fav_panel: PanelContainer
-var _fav_title_label: Label
-var _fav_remove_btn: Button
-var _fav_list: ItemList
+var _more_popup: PanelContainer
+var _more_fav_view_btn: Button
+var _more_add_current_btn: Button
+var _more_clear_favs_btn: Button
 
 func _ready():
 	OS.set_screen_orientation(OS.SCREEN_ORIENTATION_PORTRAIT)
-	print("--- ЗАПУСК ПРИЛОЖЕНИЯ (ПОРТРЕТНЫЙ РЕЖИМ) ---")
+	print("--- ЗАПУСК ПРИЛОЖЕНИЯ ---")
 	
 	if file_list == null:
 		printerr("ОШИБКА: Узел 'VBox/FileList' не найден!")
@@ -72,7 +83,7 @@ func _ready():
 		printerr("ОШИБКА: Один из узлов в TopBar или VBox не найден!")
 		return
 	
-	_build_extra_ui()
+	_build_clean_ui()
 	_setup_layout()
 	
 	_search_timer = Timer.new()
@@ -90,13 +101,112 @@ func _ready():
 	back_btn.connect("pressed", self, "_on_back")
 	search_box.connect("text_changed", self, "_on_search")
 	file_list.connect("item_activated", self, "_on_item_activated")
-	connect("resized", self, "_apply_responsive_sizes")
+	file_list.connect("gui_input", self, "_on_file_list_gui_input")
+	connect("resized", self, "_on_root_resized")
 	
 	_load_snapshot("res://structure.json")
 
-func _build_extra_ui():
-	path_label.visible = false
+func _build_clean_ui():
+	var vbox = $VBox
+	var top_bar = $VBox/TopBar
 	
+	_filter_btn = Button.new()
+	_filter_btn.name = "FilterBtn"
+	_filter_btn.text = "Фильтры"
+	_filter_btn.toggle_mode = true
+	_filter_btn.connect("pressed", self, "_on_toggle_filter_popup")
+	
+	_more_btn = Button.new()
+	_more_btn.name = "MoreBtn"
+	_more_btn.text = "•••"
+	_more_btn.flat = true
+	_more_btn.toggle_mode = true
+	_more_btn.connect("pressed", self, "_on_toggle_more_popup")
+	
+	var clear_idx: int = clear_btn.get_index()
+	top_bar.add_child(_filter_btn)
+	top_bar.move_child(_filter_btn, clear_idx)
+	top_bar.add_child(_more_btn)
+	
+	# Окошко фильтров (скрыто по умолчанию)
+	_filter_popup = PanelContainer.new()
+	_filter_popup.name = "FilterPopup"
+	_filter_popup.visible = false
+	_filter_popup.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	
+	var f_vbox = VBoxContainer.new()
+	f_vbox.add_constant_override("separation", 6)
+	
+	var f_row = HBoxContainer.new()
+	f_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	f_row.add_constant_override("separation", 6)
+	
+	var filter_defs = [
+		[TypeFilter.ALL, "Все"],
+		[TypeFilter.DIRS, "Папки"],
+		[TypeFilter.ARCHIVES, "Архивы"],
+		[TypeFilter.FILES, "Файлы"]
+	]
+	for entry in filter_defs:
+		var t_id: int = entry[0]
+		var t_label: String = entry[1]
+		var b = Button.new()
+		b.text = t_label
+		b.toggle_mode = true
+		b.pressed = (t_id == _type_filter)
+		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		b.connect("pressed", self, "_on_filter_selected", [t_id])
+		f_row.add_child(b)
+		_filter_buttons[t_id] = b
+	
+	var f_bottom = HBoxContainer.new()
+	f_bottom.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	f_bottom.add_constant_override("separation", 6)
+	
+	var f_hint = Label.new()
+	f_hint.text = "Область поиска:"
+	f_hint.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	f_hint.valign = Label.VALIGN_CENTER
+	
+	_scope_btn = Button.new()
+	_scope_btn.text = "Везде"
+	_scope_btn.connect("pressed", self, "_on_toggle_scope")
+	
+	f_bottom.add_child(f_hint)
+	f_bottom.add_child(_scope_btn)
+	
+	f_vbox.add_child(f_row)
+	f_vbox.add_child(f_bottom)
+	_filter_popup.add_child(f_vbox)
+	
+	# Меню "•••" (скрыто по умолчанию)
+	_more_popup = PanelContainer.new()
+	_more_popup.name = "MorePopup"
+	_more_popup.visible = false
+	_more_popup.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	
+	var m_vbox = VBoxContainer.new()
+	m_vbox.add_constant_override("separation", 6)
+	
+	_more_fav_view_btn = Button.new()
+	_more_fav_view_btn.text = "★ Избранное (0)"
+	_more_fav_view_btn.connect("pressed", self, "_on_toggle_favorites_view")
+	
+	_more_add_current_btn = Button.new()
+	_more_add_current_btn.text = "+ Добавить текущую папку в избранное"
+	_more_add_current_btn.connect("pressed", self, "_on_toggle_current_dir_favorite")
+	
+	_more_clear_favs_btn = Button.new()
+	_more_clear_favs_btn.text = "Очистить все закладки"
+	_more_clear_favs_btn.connect("pressed", self, "_on_clear_favorites")
+	
+	m_vbox.add_child(_more_fav_view_btn)
+	m_vbox.add_child(_more_add_current_btn)
+	m_vbox.add_child(_more_clear_favs_btn)
+	_more_popup.add_child(m_vbox)
+	
+	# Кликабельные крошки пути вместо PathLabel
+	path_label.visible = false
 	_crumb_panel = PanelContainer.new()
 	_crumb_panel.name = "CrumbBar"
 	_crumb_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -121,103 +231,13 @@ func _build_extra_ui():
 	crumb_hbox.add_child(_crumb_count_label)
 	_crumb_panel.add_child(crumb_hbox)
 	
-	var vbox = $VBox
 	var path_idx: int = path_label.get_index()
+	vbox.add_child(_filter_popup)
+	vbox.move_child(_filter_popup, path_idx)
+	vbox.add_child(_more_popup)
+	vbox.move_child(_more_popup, path_idx + 1)
 	vbox.add_child(_crumb_panel)
-	vbox.move_child(_crumb_panel, path_idx)
-	
-	_controls_box = VBoxContainer.new()
-	_controls_box.name = "ControlsBox"
-	_controls_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_controls_box.add_constant_override("separation", 6)
-	
-	_filter_row = HBoxContainer.new()
-	_filter_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_filter_row.add_constant_override("separation", 6)
-	
-	var filter_defs = [
-		[TypeFilter.ALL, "Все"],
-		[TypeFilter.DIRS, "Папки"],
-		[TypeFilter.ARCHIVES, "Архивы"],
-		[TypeFilter.FILES, "Файлы"]
-	]
-	for entry in filter_defs:
-		var t_id: int = entry[0]
-		var t_label: String = entry[1]
-		var b = Button.new()
-		b.text = t_label
-		b.toggle_mode = true
-		b.pressed = (t_id == _type_filter)
-		b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-		b.connect("pressed", self, "_on_filter_selected", [t_id])
-		_filter_row.add_child(b)
-		_filter_buttons[t_id] = b
-	
-	_action_row = HBoxContainer.new()
-	_action_row.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_action_row.add_constant_override("separation", 6)
-	
-	_scope_btn = Button.new()
-	_scope_btn.text = "Поиск: Везде"
-	_scope_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_scope_btn.connect("pressed", self, "_on_toggle_scope")
-	
-	_fav_add_btn = Button.new()
-	_fav_add_btn.text = "☆ В закладки"
-	_fav_add_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_fav_add_btn.connect("pressed", self, "_on_toggle_current_favorite")
-	
-	_fav_toggle_btn = Button.new()
-	_fav_toggle_btn.text = "★ Закладки (0)"
-	_fav_toggle_btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_fav_toggle_btn.connect("pressed", self, "_on_toggle_fav_panel")
-	
-	_action_row.add_child(_scope_btn)
-	_action_row.add_child(_fav_add_btn)
-	_action_row.add_child(_fav_toggle_btn)
-	
-	_controls_box.add_child(_filter_row)
-	_controls_box.add_child(_action_row)
-	
-	var file_idx: int = file_list.get_index()
-	vbox.add_child(_controls_box)
-	vbox.move_child(_controls_box, file_idx)
-	
-	_fav_panel = PanelContainer.new()
-	_fav_panel.name = "FavoritesPanel"
-	_fav_panel.visible = false
-	_fav_panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_fav_panel.set_custom_minimum_size(Vector2(0, 150))
-	
-	var fav_vbox = VBoxContainer.new()
-	fav_vbox.add_constant_override("separation", 6)
-	
-	var fav_header = HBoxContainer.new()
-	fav_header.add_constant_override("separation", 6)
-	
-	_fav_title_label = Label.new()
-	_fav_title_label.text = "Закладки (двойной тап — открыть)"
-	_fav_title_label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_fav_title_label.clip_text = true
-	
-	_fav_remove_btn = Button.new()
-	_fav_remove_btn.text = "Удалить"
-	_fav_remove_btn.connect("pressed", self, "_on_remove_selected_favorite")
-	
-	fav_header.add_child(_fav_title_label)
-	fav_header.add_child(_fav_remove_btn)
-	
-	_fav_list = ItemList.new()
-	_fav_list.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_fav_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	_fav_list.connect("item_activated", self, "_on_favorite_activated")
-	
-	fav_vbox.add_child(fav_header)
-	fav_vbox.add_child(_fav_list)
-	_fav_panel.add_child(fav_vbox)
-	
-	vbox.add_child(_fav_panel)
-	vbox.move_child(_fav_panel, file_idx + 1)
+	vbox.move_child(_crumb_panel, path_idx + 2)
 
 func _setup_layout():
 	set_anchors_and_margins_preset(Control.PRESET_WIDE)
@@ -234,10 +254,10 @@ func _setup_layout():
 	
 	file_list.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	file_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	file_list.set_custom_minimum_size(Vector2(0, 180))
+	file_list.set_custom_minimum_size(Vector2(0, 200))
+	file_list.focus_mode = Control.FOCUS_NONE
 	
 	status.clip_text = true
-	
 	back_btn.text = "Назад"
 	clear_btn.text = "Очистить"
 
@@ -262,23 +282,24 @@ func _init_fonts():
 		search_box.add_font_override("font", _list_font)
 		search_box.add_font_override("placeholder_font", _list_font)
 		file_list.add_font_override("font", _list_font)
-		_fav_list.add_font_override("font", _list_font)
 		
 		path_label.add_font_override("font", _ui_font)
 		back_btn.add_font_override("font", _ui_font)
 		clear_btn.add_font_override("font", _ui_font)
+		_filter_btn.add_font_override("font", _ui_font)
+		_more_btn.add_font_override("font", _ui_font)
 		
 		status.add_font_override("font", _small_font)
 		_crumb_count_label.add_font_override("font", _small_font)
 		_scope_btn.add_font_override("font", _small_font)
-		_fav_add_btn.add_font_override("font", _small_font)
-		_fav_toggle_btn.add_font_override("font", _small_font)
-		_fav_title_label.add_font_override("font", _small_font)
-		_fav_remove_btn.add_font_override("font", _small_font)
+		_more_fav_view_btn.add_font_override("font", _small_font)
+		_more_add_current_btn.add_font_override("font", _small_font)
+		_more_clear_favs_btn.add_font_override("font", _small_font)
 		
 		for b in _filter_buttons.values():
 			b.add_font_override("font", _small_font)
 		
+		_apply_font_recursive(_filter_popup, _small_font)
 		print("Шрифт Opel Sans Bold успешно загружен.")
 	else:
 		print("ВНИМАНИЕ: Файл шрифта 'res://Opel Sans Bold.ttf' не найден в корне проекта!")
@@ -291,6 +312,17 @@ func _init_fonts():
 		arrow_font.font_data = arrow_data
 		arrow_font.size = 20
 		print("Шрифт Arrows успешно загружен.")
+
+func _apply_font_recursive(node: Node, f: Font):
+	if node is Label or node is Button:
+		node.add_font_override("font", f)
+	for c in node.get_children():
+		_apply_font_recursive(c, f)
+
+func _on_root_resized():
+	_apply_responsive_sizes()
+	if file_list != null and file_list.get_item_count() > 0:
+		_refresh_list()
 
 func _apply_responsive_sizes():
 	var w: float = rect_size.x
@@ -310,38 +342,30 @@ func _apply_responsive_sizes():
 	if _list_font != null:
 		_list_font.size = int(round(16.0 * scale))
 	if _ui_font != null:
-		_ui_font.size = int(round(14.0 * scale))
+		_ui_font.size = int(round(13.5 * scale))
 	if _small_font != null:
 		_small_font.size = int(round(12.5 * scale))
 	
-	var top_h: int = int(round(44.0 * scale))
+	var top_h: int = int(round(42.0 * scale))
 	var small_h: int = int(round(34.0 * scale))
 	
 	$VBox/TopBar.set_custom_minimum_size(Vector2(0, top_h))
-	search_box.set_custom_minimum_size(Vector2(80, top_h))
-	back_btn.set_custom_minimum_size(Vector2(int(round(74.0 * scale)), top_h))
-	clear_btn.set_custom_minimum_size(Vector2(int(round(88.0 * scale)), top_h))
+	search_box.set_custom_minimum_size(Vector2(60, top_h))
+	back_btn.set_custom_minimum_size(Vector2(int(round(66.0 * scale)), top_h))
+	_filter_btn.set_custom_minimum_size(Vector2(int(round(74.0 * scale)), top_h))
+	clear_btn.set_custom_minimum_size(Vector2(int(round(42.0 * scale)) if w < 380.0 else int(round(80.0 * scale)), top_h))
+	clear_btn.text = "✕" if w < 380.0 else "Очистить"
+	_more_btn.set_custom_minimum_size(Vector2(int(round(34.0 * scale)), top_h))
 	
 	_crumb_panel.set_custom_minimum_size(Vector2(0, small_h))
 	status.set_custom_minimum_size(Vector2(0, int(round(32.0 * scale))))
 	
 	for b in _filter_buttons.values():
 		b.set_custom_minimum_size(Vector2(0, small_h))
-	
-	_scope_btn.set_custom_minimum_size(Vector2(0, small_h))
-	_fav_add_btn.set_custom_minimum_size(Vector2(0, small_h))
-	_fav_toggle_btn.set_custom_minimum_size(Vector2(0, small_h))
-	_fav_remove_btn.set_custom_minimum_size(Vector2(int(round(82.0 * scale)), int(round(30.0 * scale))))
-	
-	var very_narrow: bool = w < 360.0
-	if very_narrow:
-		_scope_btn.text = "В папке" if _search_in_current_dir else "Везде"
-		_fav_add_btn.text = "★ Есть" if _favorites.has(current_dir) else "☆ +"
-		_fav_toggle_btn.text = "★ (%d)" % _favorites.size()
-	else:
-		_scope_btn.text = "В папке" if _search_in_current_dir else "Везде"
-		_fav_add_btn.text = "★ В закладках" if _favorites.has(current_dir) else "☆ В закладки"
-		_fav_toggle_btn.text = "★ Закладки (%d)" % _favorites.size()
+	_scope_btn.set_custom_minimum_size(Vector2(int(round(92.0 * scale)), small_h))
+	_more_fav_view_btn.set_custom_minimum_size(Vector2(0, small_h))
+	_more_add_current_btn.set_custom_minimum_size(Vector2(0, small_h))
+	_more_clear_favs_btn.set_custom_minimum_size(Vector2(0, small_h))
 	
 	_refresh_breadcrumbs_fonts()
 
@@ -375,6 +399,7 @@ func _apply_modern_theme():
 		return
 	
 	var bg_color: Color = Color("#0D1015")
+	_empty_focus = StyleBoxEmpty.new()
 	
 	var bg_style = StyleBoxFlat.new()
 	bg_style.bg_color = bg_color
@@ -385,8 +410,8 @@ func _apply_modern_theme():
 	add_child(bg_panel)
 	move_child(bg_panel, 0)
 	
-	var input_normal = _make_box(_surface_color, _border_color, 9, 1, 12, 6)
-	var input_focus = _make_box(_elevated_color, _accent_color, 9, 1, 12, 6)
+	var input_normal = _make_box(_surface_color, _border_color, 9, 1, 10, 6)
+	var input_focus = _make_box(_elevated_color, _accent_color, 9, 1, 10, 6)
 	search_box.add_stylebox_override("normal", input_normal)
 	search_box.add_stylebox_override("focus", input_focus)
 	search_box.add_color_override("font_color", _text_color)
@@ -394,66 +419,120 @@ func _apply_modern_theme():
 	search_box.add_color_override("cursor_color", _accent_color)
 	
 	_btn_normal = _make_box(_surface_color, _border_color, 9, 1, 8, 6)
-	_btn_hover = _make_box(_elevated_color, _accent_color, 9, 1, 8, 6)
-	_btn_active = _make_box(_selected_bg, _accent_color, 9, 1, 8, 6)
+	_btn_hover = _make_box(_elevated_color, _border_color, 9, 1, 8, 6)
+	_btn_active = _make_box(_selected_bg, _border_color, 9, 1, 8, 6)
 	
 	for btn in [back_btn, clear_btn]:
 		_style_button(btn, false)
+	_style_button(_filter_btn, _filter_popup.visible or _type_filter != TypeFilter.ALL or _search_in_current_dir)
+	_style_more_button(_more_popup.visible or _showing_favorites_view)
 	
-	_crumb_panel.add_stylebox_override("panel", _make_box(_surface_color, _border_color, 9, 1, 10, 4))
-	_crumb_count_label.add_color_override("font_color", _muted_text)
-	_fav_title_label.add_color_override("font_color", _text_color)
+	_filter_popup.add_stylebox_override("panel", _make_box(_surface_color, _border_color, 10, 1, 8, 8))
+	_more_popup.add_stylebox_override("panel", _make_box(_surface_color, _border_color, 10, 1, 8, 8))
+	
+	for child in _filter_popup.get_children():
+		_color_labels_recursive(child, _muted_text)
 	
 	for b in _filter_buttons.values():
 		_style_button(b, b.pressed)
-	
 	_style_button(_scope_btn, _search_in_current_dir)
-	_style_button(_fav_add_btn, false)
-	_style_button(_fav_toggle_btn, _fav_panel.visible)
-	_style_button(_fav_remove_btn, false)
+	_style_button(_more_fav_view_btn, _showing_favorites_view)
+	_style_button(_more_add_current_btn, _is_favorite(current_dir, true))
+	_style_button(_more_clear_favs_btn, false)
 	
-	_fav_panel.add_stylebox_override("panel", _make_box(_surface_color, _accent_color, 10, 1, 8, 8))
+	_crumb_panel.add_stylebox_override("panel", _make_box(_surface_color, _border_color, 9, 1, 10, 4))
+	_crumb_count_label.add_color_override("font_color", _muted_text)
 	
 	var list_bg = _make_box(_surface_color, _border_color, 11, 1, 6, 6)
-	var list_item_selected = _make_box(_selected_bg, _accent_color, 7, 1, 10, 8)
+	var list_item_selected = _make_box(_selected_bg, _border_color, 7, 1, 10, 8)
 	var list_cursor = _make_box(_elevated_color, _border_color, 7, 1, 10, 8)
 	
-	for lst in [file_list, _fav_list]:
-		lst.add_stylebox_override("bg", list_bg)
-		lst.add_stylebox_override("bg_focus", list_bg)
-		lst.add_stylebox_override("selected", list_item_selected)
-		lst.add_stylebox_override("selected_focus", list_item_selected)
-		lst.add_stylebox_override("cursor", list_cursor)
-		lst.add_stylebox_override("cursor_unfocused", list_cursor)
-		lst.add_color_override("font_color", _text_color)
-		lst.add_color_override("font_color_selected", Color("#FFFFFF"))
-		lst.add_color_override("guide_color", Color(0, 0, 0, 0))
-		lst.add_constant_override("vseparation", 6)
-		lst.add_constant_override("hseparation", 8)
+	file_list.add_stylebox_override("bg", list_bg)
+	file_list.add_stylebox_override("bg_focus", list_bg)
+	file_list.add_stylebox_override("selected", list_item_selected)
+	file_list.add_stylebox_override("selected_focus", list_item_selected)
+	file_list.add_stylebox_override("cursor", list_cursor)
+	file_list.add_stylebox_override("cursor_unfocused", list_cursor)
+	file_list.add_color_override("font_color", _text_color)
+	file_list.add_color_override("font_color_selected", Color("#FFFFFF"))
+	file_list.add_color_override("guide_color", Color(0, 0, 0, 0))
+	file_list.add_constant_override("vseparation", 6)
+	file_list.add_constant_override("hseparation", 8)
 	
 	var status_box = _make_box(_surface_color, _border_color, 9, 1, 12, 5)
 	status.add_stylebox_override("normal", status_box)
 	status.add_color_override("font_color", _muted_text)
 	status.valign = Label.VALIGN_CENTER
 
+func _color_labels_recursive(node: Node, col: Color):
+	if node is Label:
+		node.add_color_override("font_color", col)
+	for c in node.get_children():
+		_color_labels_recursive(c, col)
+
 func _style_button(btn: Button, active: bool):
 	if btn == null or _btn_normal == null:
 		return
+	btn.focus_mode = Control.FOCUS_NONE
 	btn.add_stylebox_override("normal", _btn_active if active else _btn_normal)
 	btn.add_stylebox_override("hover", _btn_hover)
 	btn.add_stylebox_override("pressed", _btn_active)
-	btn.add_stylebox_override("focus", _btn_hover)
+	btn.add_stylebox_override("focus", _empty_focus)
 	btn.add_color_override("font_color", Color("#FFFFFF") if active else _text_color)
 	btn.add_color_override("font_color_hover", Color("#FFFFFF"))
 	btn.add_color_override("font_color_pressed", Color("#FFFFFF"))
+
+func _style_more_button(active: bool):
+	if _more_btn == null:
+		return
+	_more_btn.flat = true
+	_more_btn.focus_mode = Control.FOCUS_NONE
+	_more_btn.add_stylebox_override("normal", _empty_focus)
+	_more_btn.add_stylebox_override("hover", _empty_focus)
+	_more_btn.add_stylebox_override("pressed", _empty_focus)
+	_more_btn.add_stylebox_override("focus", _empty_focus)
+	_more_btn.add_color_override("font_color", _accent_color if active else _text_color)
+	_more_btn.add_color_override("font_color_hover", _accent_color)
+	_more_btn.add_color_override("font_color_pressed", _accent_color)
+
+func _on_toggle_filter_popup():
+	_filter_btn.release_focus()
+	_filter_popup.visible = _filter_btn.pressed
+	if _filter_popup.visible:
+		_more_popup.visible = false
+		_more_btn.pressed = false
+	_style_button(_filter_btn, _filter_popup.visible or _type_filter != TypeFilter.ALL or _search_in_current_dir)
+	_style_more_button(_more_popup.visible or _showing_favorites_view)
+
+func _on_toggle_more_popup():
+	_more_btn.release_focus()
+	_more_popup.visible = _more_btn.pressed
+	if _more_popup.visible:
+		_filter_popup.visible = false
+		_filter_btn.pressed = false
+	_refresh_more_menu_labels()
+	_style_more_button(_more_popup.visible or _showing_favorites_view)
+	_style_button(_filter_btn, _filter_popup.visible or _type_filter != TypeFilter.ALL or _search_in_current_dir)
 
 func _refresh_breadcrumbs(visible_count: int, is_searching: bool):
 	for child in _crumb_box.get_children():
 		child.queue_free()
 	
+	if _showing_favorites_view:
+		var fav_lbl = Label.new()
+		fav_lbl.text = "★ Избранное"
+		fav_lbl.valign = Label.VALIGN_CENTER
+		if _ui_font != null:
+			fav_lbl.add_font_override("font", _ui_font)
+		fav_lbl.add_color_override("font_color", _gold_color)
+		_crumb_box.add_child(fav_lbl)
+		_crumb_count_label.text = "%d эл." % visible_count
+		return
+	
 	var root_btn = Button.new()
 	root_btn.text = "/"
 	root_btn.flat = true
+	root_btn.focus_mode = Control.FOCUS_NONE
 	root_btn.set_custom_minimum_size(Vector2(0, 26))
 	if _ui_font != null:
 		root_btn.add_font_override("font", _ui_font)
@@ -480,6 +559,7 @@ func _refresh_breadcrumbs(visible_count: int, is_searching: bool):
 			var part_btn = Button.new()
 			part_btn.text = parts[i]
 			part_btn.flat = true
+			part_btn.focus_mode = Control.FOCUS_NONE
 			part_btn.set_custom_minimum_size(Vector2(0, 26))
 			if _ui_font != null:
 				part_btn.add_font_override("font", _ui_font)
@@ -496,13 +576,14 @@ func _refresh_breadcrumbs(visible_count: int, is_searching: bool):
 		_crumb_count_label.text = "%d эл." % visible_count
 
 func _on_crumb_clicked(target_dir: String):
+	_showing_favorites_view = false
 	current_dir = target_dir
 	_search_timer.stop()
 	if search_box.text != "":
 		search_box.text = ""
 	filtered = []
 	_total_matches = 0
-	_update_fav_button_state()
+	_refresh_more_menu_labels()
 	_refresh_list()
 	status.text = "Папка: /" + current_dir
 
@@ -510,19 +591,24 @@ func _on_filter_selected(t_id: int):
 	_type_filter = t_id
 	for k in _filter_buttons.keys():
 		var b = _filter_buttons[k]
+		b.release_focus()
 		b.pressed = (k == _type_filter)
 		_style_button(b, k == _type_filter)
+	_style_button(_filter_btn, _filter_popup.visible or _type_filter != TypeFilter.ALL or _search_in_current_dir)
 	
-	if search_box.text.strip_edges() != "":
-		_execute_search()
-	else:
-		_refresh_list()
+	if not _showing_favorites_view:
+		if search_box.text.strip_edges() != "":
+			_execute_search()
+		else:
+			_refresh_list()
 
 func _on_toggle_scope():
+	_scope_btn.release_focus()
 	_search_in_current_dir = not _search_in_current_dir
+	_scope_btn.text = "В папке" if _search_in_current_dir else "Везде"
 	_style_button(_scope_btn, _search_in_current_dir)
-	_apply_responsive_sizes()
-	if search_box.text.strip_edges() != "":
+	_style_button(_filter_btn, _filter_popup.visible or _type_filter != TypeFilter.ALL or _search_in_current_dir)
+	if not _showing_favorites_view and search_box.text.strip_edges() != "":
 		_execute_search()
 
 func _matches_type_filter(item_name: String) -> bool:
@@ -540,21 +626,35 @@ func _matches_type_filter(item_name: String) -> bool:
 		_:
 			return true
 
-# --- ИЗБРАННОЕ ---
+# --- ИЗБРАННОЕ (ПАПКИ И ФАЙЛЫ) ---
+func _find_favorite_index(target_path: String, is_dir: bool) -> int:
+	for i in range(_favorites.size()):
+		var entry = _favorites[i]
+		if typeof(entry) == TYPE_DICTIONARY:
+			if entry.get("path", "") == target_path and bool(entry.get("is_dir", false)) == is_dir:
+				return i
+	return -1
+
+func _is_favorite(target_path: String, is_dir: bool) -> bool:
+	return _find_favorite_index(target_path, is_dir) != -1
+
 func _load_favorites():
 	_favorites = []
 	var f = File.new()
-	if not f.file_exists(FAVORITES_PATH):
-		_refresh_favorites_ui()
-		return
-	if f.open(FAVORITES_PATH, File.READ) == OK:
+	if f.file_exists(FAVORITES_PATH) and f.open(FAVORITES_PATH, File.READ) == OK:
 		var parsed = JSON.parse(f.get_as_text())
 		f.close()
 		if parsed.error == OK and typeof(parsed.result) == TYPE_ARRAY:
-			for p in parsed.result:
-				if typeof(p) == TYPE_STRING and not _favorites.has(p):
-					_favorites.append(p)
-	_refresh_favorites_ui()
+			for item in parsed.result:
+				if typeof(item) == TYPE_DICTIONARY and item.has("path"):
+					var p: String = str(item["path"])
+					var d: bool = bool(item.get("is_dir", p.ends_with("/")))
+					if not _is_favorite(p, d):
+						_favorites.append({"path": p, "is_dir": d})
+				elif typeof(item) == TYPE_STRING:
+					if not _is_favorite(item, true):
+						_favorites.append({"path": item, "is_dir": true})
+	_refresh_more_menu_labels()
 
 func _save_favorites():
 	var f = File.new()
@@ -562,77 +662,73 @@ func _save_favorites():
 		f.store_string(JSON.print(_favorites))
 		f.close()
 
-func _refresh_favorites_ui():
-	_fav_list.clear()
-	for fav_path in _favorites:
-		var label: String = "/" if fav_path == "" else "/" + fav_path
-		_fav_list.add_item("★  " + label)
-		var idx: int = _fav_list.get_item_count() - 1
-		_fav_list.set_item_metadata(idx, fav_path)
-		_fav_list.set_item_custom_fg_color(idx, _gold_color)
-	_update_fav_button_state()
+func _refresh_more_menu_labels():
+	_more_fav_view_btn.text = ("← Назад к каталогу" if _showing_favorites_view else "★ Избранное (%d)" % _favorites.size())
+	var in_favs: bool = _is_favorite(current_dir, true)
+	_more_add_current_btn.text = ("✓ Текущая папка в избранном (убрать)" if in_favs else "+ Добавить текущую папку в избранное")
+	_style_button(_more_fav_view_btn, _showing_favorites_view)
+	_style_button(_more_add_current_btn, in_favs)
+	_style_more_button(_more_popup.visible or _showing_favorites_view)
 
-func _update_fav_button_state():
-	var is_fav: bool = _favorites.has(current_dir)
-	_style_button(_fav_add_btn, is_fav)
-	var w: float = rect_size.x if rect_size.x > 1.0 else get_viewport().size.x
-	if w < 360.0:
-		_fav_add_btn.text = "★ Есть" if is_fav else "☆ +"
-		_fav_toggle_btn.text = "★ (%d)" % _favorites.size()
+func _toggle_favorite_item(target_path: String, is_dir: bool):
+	var idx: int = _find_favorite_index(target_path, is_dir)
+	var kind_name: String = "папка" if is_dir else "файл"
+	var display_p: String = "/" + target_path.trim_prefix("/")
+	if idx != -1:
+		_favorites.remove(idx)
+		status.text = "Убрано из избранного (%s): %s" % [kind_name, display_p]
 	else:
-		_fav_add_btn.text = "★ В закладках" if is_fav else "☆ В закладки"
-		_fav_toggle_btn.text = "★ Закладки (%d)" % _favorites.size()
-
-func _on_toggle_current_favorite():
-	if _favorites.has(current_dir):
-		_favorites.erase(current_dir)
-		status.text = "Убрано из закладок: /" + current_dir
-	else:
-		_favorites.append(current_dir)
-		status.text = "Добавлено в закладки: /" + current_dir
+		_favorites.append({"path": target_path, "is_dir": is_dir})
+		status.text = "Добавлено в избранное (%s): %s" % [kind_name, display_p]
 	_save_favorites()
-	_refresh_favorites_ui()
-
-func _on_toggle_fav_panel():
-	_fav_panel.visible = not _fav_panel.visible
-	_style_button(_fav_toggle_btn, _fav_panel.visible)
-
-func _on_favorite_activated(index: int):
-	var fav_path = _fav_list.get_item_metadata(index)
-	if fav_path == null:
-		return
-	current_dir = fav_path
-	_fav_panel.visible = false
-	_style_button(_fav_toggle_btn, false)
-	_search_timer.stop()
-	if search_box.text != "":
-		search_box.text = ""
-	filtered = []
-	_total_matches = 0
-	_update_fav_button_state()
+	_refresh_more_menu_labels()
 	_refresh_list()
-	status.text = "Закладка: /" + current_dir
 
-func _on_remove_selected_favorite():
-	var selected = _fav_list.get_selected_items()
-	if selected.size() == 0:
-		return
-	var fav_path = _fav_list.get_item_metadata(selected[0])
-	if fav_path != null and _favorites.has(fav_path):
-		_favorites.erase(fav_path)
-		_save_favorites()
-		_refresh_favorites_ui()
-		status.text = "Удалено из закладок: /" + fav_path
+func _on_toggle_current_dir_favorite():
+	_more_add_current_btn.release_focus()
+	_toggle_favorite_item(current_dir, true)
+	_more_popup.visible = false
+	_more_btn.pressed = false
+	_style_more_button(_showing_favorites_view)
+
+func _on_toggle_favorites_view():
+	_more_fav_view_btn.release_focus()
+	_showing_favorites_view = not _showing_favorites_view
+	_more_popup.visible = false
+	_more_btn.pressed = false
+	_refresh_more_menu_labels()
+	_refresh_list()
+	status.text = ("Избранное: 2x тап — открыть/копировать, тап по - — убрать" if _showing_favorites_view else "Папка: /" + current_dir)
+
+func _on_clear_favorites():
+	_more_clear_favs_btn.release_focus()
+	_favorites.clear()
+	_save_favorites()
+	_more_popup.visible = false
+	_more_btn.pressed = false
+	_refresh_more_menu_labels()
+	_refresh_list()
+	status.text = "Закладки очищены"
 
 func _on_clear():
+	clear_btn.release_focus()
 	_search_timer.stop()
 	search_box.text = ""
 	filtered = []
 	_total_matches = 0
 	_refresh_list()
-	status.text = "Загружено: %d путей" % all_paths.size()
+	if not _showing_favorites_view:
+		status.text = "Загружено: %d путей" % all_paths.size()
 
 func _on_back():
+	back_btn.release_focus()
+	if _showing_favorites_view:
+		_showing_favorites_view = false
+		_refresh_more_menu_labels()
+		_refresh_list()
+		status.text = "Папка: /" + current_dir
+		return
+	
 	if current_dir == "":
 		return
 	
@@ -646,7 +742,7 @@ func _on_back():
 		current_dir += "/"
 	
 	print("Возврат назад в папку: ", current_dir)
-	_update_fav_button_state()
+	_refresh_more_menu_labels()
 	_refresh_list()
 
 func _load_snapshot(path: String):
@@ -677,7 +773,7 @@ func _load_snapshot(path: String):
 	
 	_build_search_index()
 	_build_directory_cache()
-	_update_fav_button_state()
+	_refresh_more_menu_labels()
 	_refresh_list()
 	status.text = "Загружено: %d путей" % all_paths.size()
 
@@ -739,8 +835,44 @@ func _get_parent_dir(full_path: String) -> String:
 		return ""
 	return clean.substr(0, last_slash + 1)
 
+func _format_right_aligned_row(left_text: String, right_marker: String) -> String:
+	if _list_font == null:
+		return left_text + "   " + right_marker
+	var avail_w: float = max(120.0, file_list.rect_size.x - 42.0)
+	var left_w: float = _list_font.get_string_size(left_text).x
+	var marker_w: float = _list_font.get_string_size(right_marker).x
+	var space_w: float = max(4.0, _list_font.get_string_size(" ").x)
+	var gap_w: float = avail_w - left_w - marker_w
+	var spaces: int = int(floor(gap_w / space_w))
+	if spaces < 2:
+		spaces = 2
+	var pad: String = ""
+	for _i in range(spaces):
+		pad += " "
+	return left_text + pad + right_marker
+
 func _refresh_list():
+	_last_tap_idx = -1
 	file_list.clear()
+	
+	if _showing_favorites_view:
+		_refresh_breadcrumbs(_favorites.size(), false)
+		for entry in _favorites:
+			var f_path: String = str(entry.get("path", ""))
+			var f_is_dir: bool = bool(entry.get("is_dir", false))
+			var icon: String = "📁  " if f_is_dir else ("📦  " if (f_path.ends_with(".dvpl") or f_path.ends_with(".pak")) else "📄  ")
+			var col: Color = _folder_color if f_is_dir else (_gold_color if (f_path.ends_with(".dvpl") or f_path.ends_with(".pak")) else _text_color)
+			var disp_path: String = "/" if f_path == "" else "/" + f_path
+			var line: String = _format_right_aligned_row(icon + disp_path, "-")
+			file_list.add_item(line)
+			var idx: int = file_list.get_item_count() - 1
+			file_list.set_item_metadata(idx, {
+				"kind": "fav",
+				"path": f_path,
+				"is_dir": f_is_dir
+			})
+			file_list.set_item_custom_fg_color(idx, col)
+		return
 	
 	var is_searching: bool = search_box.text.strip_edges() != ""
 	var raw_items = []
@@ -763,26 +895,35 @@ func _refresh_list():
 	
 	for item_name in items:
 		var is_dir: bool = item_name.ends_with("/")
-		var display_name: String = item_name
-		
+		var full_target: String
 		if is_dir:
-			display_name = "📁  " + display_name
+			full_target = item_name.trim_prefix("/") if is_searching else current_dir + item_name
 		else:
-			if item_name.ends_with(".dvpl") or item_name.ends_with(".pak"):
-				display_name = "📦  " + display_name
-			else:
-				display_name = "📄  " + display_name
-				
-		file_list.add_item(display_name)
-		var idx: int = file_list.get_item_count() - 1
-		file_list.set_item_metadata(idx, item_name)
+			full_target = item_name if is_searching else current_dir + item_name
 		
+		var is_saved: bool = _is_favorite(full_target, is_dir)
+		var marker: String = "-" if is_saved else "+"
+		
+		var icon: String = "📄  "
+		var col: Color = _text_color
 		if is_dir:
-			file_list.set_item_custom_fg_color(idx, _folder_color)
+			icon = "📁  "
+			col = _folder_color
 		elif item_name.ends_with(".dvpl") or item_name.ends_with(".pak"):
-			file_list.set_item_custom_fg_color(idx, _gold_color)
-		else:
-			file_list.set_item_custom_fg_color(idx, _text_color)
+			icon = "📦  "
+			col = _gold_color
+		
+		var line: String = _format_right_aligned_row(icon + item_name, marker)
+		file_list.add_item(line)
+		var idx: int = file_list.get_item_count() - 1
+		file_list.set_item_metadata(idx, {
+			"kind": "entry",
+			"item_name": item_name,
+			"was_searching": is_searching,
+			"fav_path": full_target,
+			"is_dir": is_dir
+		})
+		file_list.set_item_custom_fg_color(idx, col)
 
 func _sort_items(a: String, b: String):
 	var a_is_dir: bool = a.ends_with("/")
@@ -793,13 +934,74 @@ func _sort_items(a: String, b: String):
 		return false
 	return a.nocasecmp_to(b) < 0
 
-func _on_item_activated(index: int):
-	var item_name = file_list.get_item_metadata(index)
-	if item_name == null:
-		printerr("ОШИБКА: У элемента нет метаданных!")
+func _handle_list_tap(local_pos: Vector2, force_activate: bool = false):
+	var idx: int = file_list.get_item_at_position(local_pos, true)
+	if idx < 0:
 		return
-		
-	var was_searching: bool = search_box.text.strip_edges() != ""
+	
+	# Тап по правому краю (+ / -) — добавить/убрать из избранного
+	if not force_activate and local_pos.x >= file_list.rect_size.x - 56.0:
+		var meta = file_list.get_item_metadata(idx)
+		if typeof(meta) == TYPE_DICTIONARY:
+			if meta.get("kind") == "fav":
+				_toggle_favorite_item(str(meta.get("path", "")), bool(meta.get("is_dir", false)))
+				return
+			elif meta.get("kind") == "entry":
+				_toggle_favorite_item(str(meta.get("fav_path", "")), bool(meta.get("is_dir", false)))
+				return
+	
+	file_list.select(idx, true)
+	var now_sec: float = OS.get_ticks_msec() / 1000.0
+	var is_double_tap: bool = force_activate or (
+		idx == _last_tap_idx and
+		(now_sec - _last_tap_time) <= DOUBLE_TAP_MAX_SEC and
+		local_pos.distance_to(_last_tap_pos) <= DOUBLE_TAP_MAX_DIST
+	)
+	
+	if is_double_tap:
+		_last_tap_idx = -1
+		_last_tap_time = -10.0
+		_on_item_activated(idx)
+	else:
+		_last_tap_idx = idx
+		_last_tap_time = now_sec
+		_last_tap_pos = local_pos
+
+func _on_file_list_gui_input(event: InputEvent):
+	if event is InputEventMouseButton and event.button_index == BUTTON_LEFT and event.pressed:
+		_handle_list_tap(event.position, event.doubleclick)
+	elif event is InputEventScreenTouch:
+		if event.pressed:
+			_touch_down_pos = event.position
+			_touch_moved = false
+		else:
+			if not _touch_moved and event.position.distance_to(_touch_down_pos) <= DOUBLE_TAP_MAX_DIST:
+				_handle_list_tap(event.position, false)
+	elif event is InputEventScreenDrag:
+		if event.position.distance_to(_touch_down_pos) > DOUBLE_TAP_MAX_DIST:
+			_touch_moved = true
+
+func _on_item_activated(index: int):
+	var meta = file_list.get_item_metadata(index)
+	if typeof(meta) != TYPE_DICTIONARY:
+		return
+	
+	if meta.get("kind") == "fav":
+		var f_path: String = str(meta.get("path", ""))
+		var f_is_dir: bool = bool(meta.get("is_dir", false))
+		if f_is_dir:
+			current_dir = f_path
+			_showing_favorites_view = false
+			_refresh_more_menu_labels()
+			_refresh_list()
+			status.text = "Папка: /" + current_dir
+		else:
+			OS.clipboard = f_path
+			status.text = "Скопировано: " + f_path
+		return
+	
+	var item_name: String = str(meta.get("item_name", ""))
+	var was_searching: bool = bool(meta.get("was_searching", false))
 	var is_dir: bool = item_name.ends_with("/")
 	
 	if is_dir:
@@ -812,8 +1014,7 @@ func _on_item_activated(index: int):
 		search_box.text = ""
 		filtered = []
 		_total_matches = 0
-		print("Открываем папку: ", current_dir)
-		_update_fav_button_state()
+		_refresh_more_menu_labels()
 		_refresh_list()
 		status.text = "Папка: /" + current_dir
 	else:
@@ -828,13 +1029,16 @@ func _on_item_activated(index: int):
 			search_box.text = ""
 			filtered = []
 			_total_matches = 0
-			_update_fav_button_state()
+			_refresh_more_menu_labels()
 			_refresh_list()
 			status.text = "Скопировано и открыта папка: /" + current_dir
 		else:
 			status.text = "Скопировано: " + full_path
 
 func _on_search(_new_text: String):
+	if _showing_favorites_view:
+		_showing_favorites_view = false
+		_refresh_more_menu_labels()
 	_search_timer.start()
 
 func _execute_search():
