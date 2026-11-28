@@ -19,7 +19,6 @@ jobs:
         distribution: 'temurin'
         java-version: '17'
 
-    # УСТАНАВЛИВАЕМ ANDROID SDK ВРУЧНУЮ (вместо глючного экшена)
     - name: Setup Android SDK
       run: |
         wget https://dl.google.com/android/repository/commandlinetools-linux-9477386_latest.zip
@@ -32,7 +31,6 @@ jobs:
         echo "ANDROID_HOME=$HOME/android-sdk" >> $GITHUB_ENV
         echo "$HOME/android-sdk/platform-tools" >> $GITHUB_PATH
 
-    # СКАЧИВАЕМ GODOT
     - name: Download Godot 3.5.3 headless
       run: |
         wget https://github.com/godotengine/godot/releases/download/3.5.3-stable/Godot_v3.5.3-stable_linux_headless.64.zip
@@ -40,7 +38,6 @@ jobs:
         mv Godot_v3.5.3-stable_linux_headless.64 godot
         chmod +x godot
 
-    # СКАЧИВАЕМ ШАБЛОНЫ
     - name: Download Godot Export Templates
       run: |
         wget https://github.com/godotengine/godot/releases/download/3.5.3-stable/Godot_v3.5.3-stable_export_templates.tpz
@@ -48,18 +45,29 @@ jobs:
         unzip Godot_v3.5.3-stable_export_templates.tpz
         mv templates/* ~/.local/share/godot/templates/3.5.3.stable/
 
-    # СОЗДАЕМ КЛЮЧ (для отладочной сборки)
     - name: Setup Android Keystore
       run: |
         mkdir -p ~/.android
         keytool -genkey -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
 
-    # ЭКСПОРТИРУЕМ APK
+    # ВОТ НОВЫЙ ШАГ:
+    - name: Configure Godot Editor Settings for SDK
+      run: |
+        mkdir -p ~/.config/godot
+        cat > ~/.config/godot/editor_settings-3.tres << 'EOF'
+[gd_resource type="EditorSettings" format=2]
+
+[resource]
+export/android/android_sdk_path = "/home/runner/android-sdk"
+export/android/debug_keystore = "/home/runner/.android/debug.keystore"
+export/android/debug_keystore_user = "androiddebugkey"
+export/android/debug_keystore_pass = "android"
+EOF
+
     - name: Export APK
       run: |
         ./godot --path . --export-debug "Android" ./build.apk
 
-    # ОТПРАВЛЯЕМ РЕЗУЛЬТАТ
     - name: Upload APK
       uses: actions/upload-artifact@v4
       with:
